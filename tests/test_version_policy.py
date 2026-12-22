@@ -20,7 +20,7 @@ SCRIPT = textwrap.dedent(re.search(
 
 class VersionPolicyTests(unittest.TestCase):
     def run_policy(self, node="24.24.0", pnpm="12.30.1", manager="pnpm",
-                   override="", lock=True, manifest=None):
+                   override="", lock=True, manifest=None, settings=None):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             if node is not None:
@@ -28,6 +28,8 @@ class VersionPolicyTests(unittest.TestCase):
             if manifest is None:
                 manifest = {"packageManager": f"pnpm@{pnpm}"} if manager == "pnpm" else {}
             (root / "package.json").write_text(json.dumps(manifest))
+            if settings is not None:
+                (root / "pnpm-workspace.yaml").write_text(json.dumps(settings))
             if lock:
                 name = "pnpm-lock.yaml" if manager == "pnpm" else "package-lock.json"
                 (root / name).touch()
@@ -39,6 +41,29 @@ class VersionPolicyTests(unittest.TestCase):
                 capture_output=True, text=True, check=False,
             )
             return result, output.read_text() if output.exists() else ""
+
+    def test_runtime_policy(self):
+        for runtime, expected in [
+            ({"name": "node", "version": "26.15.0"}, 1),
+            ([{"name": "node", "version": "24.x"}], 1),
+            ({"name": "node", "version": "24.24.0"}, 0),
+            ([{"name": "bun"}, {"name": "node", "version": "24.24.0"}], 0),
+            (None, 1),
+        ]:
+            with self.subTest(runtime=runtime):
+                data = {"packageManager": "pnpm@12.30.1", "devEngines": {"runtime": runtime}}
+                self.assertEqual(self.run_policy(manifest=data)[0].returncode, expected)
+
+    def test_workspace_warnings(self):
+        settings = dict(engineStrict=True, minimumReleaseAgeStrict=True,
+                        blockExoticSubdeps=True, strictDepBuilds=True, minimumReleaseAge=4320)
+        self.assertNotIn("::warning::", self.run_policy(settings=settings)[0].stdout)
+        settings.update(engineStrict=False, minimumReleaseAge=60)
+        result, _ = self.run_policy(settings=settings)
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(result.stdout.count("::warning::"), 2)
+        self.assertEqual(self.run_policy()[0].stdout.count("::warning::"), 5)
+        self.assertNotIn("::warning::", self.run_policy(manager="npm")[0].stdout)
 
     def test_default_pins(self):
         result, output = self.run_policy()

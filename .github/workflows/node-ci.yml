@@ -56,7 +56,7 @@ jobs:
         id: versions
         env:
           NODE_OVERRIDE: ${{ inputs.node-version }}
-        shell: python
+        shell: /usr/bin/python3 {0}
         run: |
           import json
           import os
@@ -80,6 +80,25 @@ jobs:
                   minimum = '.'.join(map(str, floor))
                   raise ValueError(f'{label} must be at least {minimum} on this major.')
               return value
+
+          def warn_settings():
+              path = Path('pnpm-workspace.yaml')
+              settings = {}
+              if path.is_file():
+                  try:
+                      import yaml
+                      settings = yaml.safe_load(path.read_text())
+                  except Exception:
+                      print('::warning::Cannot inspect pnpm-workspace.yaml. Check YAML and PyYAML availability.')
+                      return
+              if not isinstance(settings, dict):
+                  settings = {}
+              for key in ('engineStrict', 'minimumReleaseAgeStrict', 'blockExoticSubdeps', 'strictDepBuilds'):
+                  if settings.get(key) is not True:
+                      print(f'::warning::Explicitly set {key}: true in pnpm-workspace.yaml.')
+              age = settings.get('minimumReleaseAge')
+              if type(age) is not int or age < 4320:
+                  print('::warning::Set minimumReleaseAge to at least 4320 minutes in pnpm-workspace.yaml.')
 
           def validate():
               manager = os.environ['PACKAGE_MANAGER']
@@ -112,7 +131,17 @@ jobs:
                   raise ValueError('packageManager does not match the npm workflow input.')
               # An additional package-manager pin must not override the validated pin.
               dev = manifest.get('devEngines', {})
-              if isinstance(dev, dict) and 'packageManager' in dev:
+              if not isinstance(dev, dict):
+                  raise ValueError('devEngines must be an object.')
+              runtimes = dev.get('runtime', [])
+              for runtime in runtimes if isinstance(runtimes, list) else [runtimes]:
+                  if not isinstance(runtime, dict) or not isinstance(runtime.get('name'), str):
+                      raise ValueError('Invalid devEngines.runtime declaration.')
+                  if runtime['name'] == 'node' and runtime.get('version') != node:
+                      raise ValueError('devEngines.runtime must match the exact Node.js pin.')
+              if manager == 'pnpm':
+                  warn_settings()
+              if 'packageManager' in dev:
                   other = dev['packageManager']
                   if (not isinstance(other, dict) or other.get('name') != manager
                           or (manager == 'pnpm' and other.get('version') != pnpm)):
@@ -180,6 +209,18 @@ jobs:
           else
             npm ci
           fi
+      - name: Verify project Node.js after install
+        shell: bash
+        env:
+          EXPECTED_NODE: ${{ needs.version-policy.outputs.node }}
+        run: |
+          test "$(node --version)" = "v$EXPECTED_NODE"
+          if [ "$PACKAGE_MANAGER" = pnpm ]; then
+            actual=$(pnpm exec node -p 'process.versions.node')
+          else
+            actual=$(PATH="$PWD/node_modules/.bin:$PATH" node -p 'process.versions.node')
+          fi
+          test "$actual" = "$EXPECTED_NODE" || { echo "::error::Project Node.js differs from the validated pin"; exit 1; }
       - name: Run lint
         shell: bash
         run: |
@@ -237,6 +278,18 @@ jobs:
           else
             npm ci
           fi
+      - name: Verify project Node.js after install
+        shell: bash
+        env:
+          EXPECTED_NODE: ${{ needs.version-policy.outputs.node }}
+        run: |
+          test "$(node --version)" = "v$EXPECTED_NODE"
+          if [ "$PACKAGE_MANAGER" = pnpm ]; then
+            actual=$(pnpm exec node -p 'process.versions.node')
+          else
+            actual=$(PATH="$PWD/node_modules/.bin:$PATH" node -p 'process.versions.node')
+          fi
+          test "$actual" = "$EXPECTED_NODE" || { echo "::error::Project Node.js differs from the validated pin"; exit 1; }
       - name: Run typecheck
         shell: bash
         run: |
@@ -294,6 +347,18 @@ jobs:
           else
             npm ci
           fi
+      - name: Verify project Node.js after install
+        shell: bash
+        env:
+          EXPECTED_NODE: ${{ needs.version-policy.outputs.node }}
+        run: |
+          test "$(node --version)" = "v$EXPECTED_NODE"
+          if [ "$PACKAGE_MANAGER" = pnpm ]; then
+            actual=$(pnpm exec node -p 'process.versions.node')
+          else
+            actual=$(PATH="$PWD/node_modules/.bin:$PATH" node -p 'process.versions.node')
+          fi
+          test "$actual" = "$EXPECTED_NODE" || { echo "::error::Project Node.js differs from the validated pin"; exit 1; }
       - name: Run test
         shell: bash
         run: |
@@ -351,6 +416,18 @@ jobs:
           else
             npm ci
           fi
+      - name: Verify project Node.js after install
+        shell: bash
+        env:
+          EXPECTED_NODE: ${{ needs.version-policy.outputs.node }}
+        run: |
+          test "$(node --version)" = "v$EXPECTED_NODE"
+          if [ "$PACKAGE_MANAGER" = pnpm ]; then
+            actual=$(pnpm exec node -p 'process.versions.node')
+          else
+            actual=$(PATH="$PWD/node_modules/.bin:$PATH" node -p 'process.versions.node')
+          fi
+          test "$actual" = "$EXPECTED_NODE" || { echo "::error::Project Node.js differs from the validated pin"; exit 1; }
       - name: Run build
         shell: bash
         run: |

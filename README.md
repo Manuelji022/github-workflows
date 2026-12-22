@@ -262,3 +262,15 @@ Future `@v1` tags provide a stable compatibility line that may advance to compat
 Treat Action updates as dependency updates: verify the official stable release, resolve its commit, check runtime compatibility, and update both SHA and version comment. Standard `uses:` entries allow later automated updates.
 
 The workflows deliberately repeat setup for parallel, independent feedback. They do not implement framework detection, subdirectory/monorepo orchestration, formatting, deployment, container scanning, release automation or E2E testing. Those remain consumer responsibilities or separate changes.
+
+### Runtime and integration checks
+
+Node entries in devEngines.runtime (object or array) must match the exact Node pin.
+After installation, each code job checks Node on PATH and in the project command environment.
+The five recommended workspace settings above are checked as explicit root YAML values.
+Missing or weaker values, unreadable YAML or unavailable PyYAML produce warnings only.
+These checks do not resolve inherited settings or audit exceptions.
+
+Validation uses system Python with PyYAML on Ubuntu. The integration matrix runs the
+policy, installation and test shell steps against a temporary local dependency with npm
+and pnpm 11/12. The unit suite covers rejected versions including Node 26.15.0.
