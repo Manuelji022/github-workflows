@@ -1,0 +1,62 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "description": "Shared dependency maintenance and PR policy for Manuelji022 projects.",
+  "extends": [
+    "config:recommended"
+  ],
+  "timezone": "Europe/Madrid",
+  "schedule": [
+    "* 0-5 * * 1"
+  ],
+  "semanticCommits": "enabled",
+  "semanticCommitType": "chore",
+  "automerge": false,
+  "prConcurrentLimit": 5,
+  "vulnerabilityAlerts": {
+    "enabled": true,
+    "labels": [
+      "security"
+    ],
+    "automerge": false,
+    "dependencyDashboardApproval": false
+  },
+  "packageRules": [
+    {
+      "matchManagers": [
+        "github-actions"
+      ],
+      "pinDigests": true
+    },
+    {
+      "matchManagers": [
+        "dockerfile",
+        "docker-compose"
+      ],
+      "pinDigests": true
+    },
+    {
+      "matchPackageNames": [
+        "node",
+        "pnpm"
+      ],
+      "schedule": [
+        "at any time"
+      ]
+    },
+    {
+      "matchPackageNames": [
+        "node"
+      ],
+      "groupName": "Node.js runtime"
+    },
+    {
+      "matchUpdateTypes": [
+        "major"
+      ],
+      "dependencyDashboardApproval": true
+    }
+  ],
+  "prBodyNotes": [
+    "## Summary\nUpdate the dependencies listed in the change table above.\n\n## Why\nKeep dependencies supported and apply upstream fixes.\n\n## Scope\nDependency versions and their generated lockfiles or workflow references.\n\n## Out of scope\nUnrelated feature changes.\n\n## How to test\nReview release notes and require the repository's CI checks to pass.\n\n## Risk\nDependency changes can introduce regressions; review compatibility and test the deployment."
+  ]
+}

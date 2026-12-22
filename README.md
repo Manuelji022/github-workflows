@@ -2,17 +2,17 @@
 
 Centralized, reusable GitHub Actions workflows for consistent CI and pull-request standards across my projects.
 
-This repository owns implementation. Consumers own triggers, dependencies, scripts, project configuration, secrets, and deployment configuration. All workflows use `workflow_call` only, run at the repository root on GitHub-hosted `ubuntu-24.04`, and require no supplied secrets.
+This repository owns implementation. Consumers own triggers, dependencies, scripts, project configuration, secrets, and deployment configuration. Consumer workflows use `workflow_call`, run at the repository root on GitHub-hosted `ubuntu-24.04`, and require no supplied secrets. `validate.yml` checks this shared repository itself on PRs and pushes to main.
 
 ## Available workflows
 
 ### Node CI
 
-`node-ci.yml` runs independent `lint`, `typecheck`, `test`, and `build` jobs. Every enabled job installs locked dependencies and fails on missing scripts or command failures. Build validates compilation only. npm uses `npm ci`; pnpm uses `pnpm install --frozen-lockfile`.
+`node-ci.yml` validates the project's exact runtime and package-manager versions first, then runs independent `lint`, `typecheck`, `test`, `build`, and `Security audit` jobs. The four code checks install locked dependencies and fail on missing scripts or command failures. Build validates compilation only. npm uses `npm ci`; pnpm uses `pnpm install --frozen-lockfile`. The audit checks the committed dependency graph for high or critical known vulnerabilities without running project install scripts.
 
 ### Python CI
 
-`python-ci.yml` runs independent Ruff, ty, and pytest jobs. uv 0.12.12 installs the requested managed Python, then runs `uv sync --locked --group dev`. Checks use `uv run --no-sync ruff check .`, `uv run --no-sync ty check`, and `uv run --no-sync pytest` so execution cannot update the lockfile or resynchronize the environment. Each enabled tool must exist in `.venv/bin`.
+`python-ci.yml` runs independent Ruff, ty, and pytest jobs. uv 0.13.0 installs the requested managed Python, then runs `uv sync --locked --group dev`. Checks use `uv run --no-sync ruff check .`, `uv run --no-sync ty check`, and `uv run --no-sync pytest` so execution cannot update the lockfile or resynchronize the environment. Each enabled tool must exist in `.venv/bin`.
 
 ### PR Policy
 
@@ -53,7 +53,6 @@ jobs:
   node-ci:
     uses: Manuelji022/github-workflows/.github/workflows/node-ci.yml@v1
     with:
-      node-version: "22"
       package-manager: pnpm
 ```
 
@@ -110,16 +109,16 @@ All inputs are optional. Runtime versions are strings; run switches are booleans
 
 | Workflow | Input | Default |
 | --- | --- | --- |
-| Node | `node-version` | `"22"` |
+| Node | `node-version` | Empty; read `.node-version`, or supply an exact fallback |
 | Node | `package-manager` | `npm` (only npm/pnpm supported) |
-| Node | `run-lint`, `run-typecheck`, `run-tests`, `run-build` | `true` each |
+| Node | `run-lint`, `run-typecheck`, `run-tests`, `run-build`, `run-audit` | `true` each |
 | Python | `python-version` | `"3.13"` |
 | Python | `run-lint`, `run-typecheck`, `run-tests` | `true` each |
 | Policy | `large-loc-threshold` | `400` |
 | Policy | `oversized-loc-threshold` | `800` |
 | Policy | `large-files-threshold` | `10` |
 
-Oversized LOC must exceed large LOC. Comparisons are strictly greater-than. Disable checks explicitly with e.g. `run-build: false`. With all checks disabled, no CI jobs run (including input validation).
+Oversized LOC must exceed large LOC. Comparisons are strictly greater-than. Disable checks explicitly with e.g. `run-build: false`. Node always runs version policy even if all five optional checks are disabled. Python keeps its existing behavior.
 
 ## Required project configuration
 
@@ -138,9 +137,90 @@ Commit root `package.json` and `package-lock.json` for npm, or `pnpm-lock.yaml` 
 }
 ```
 
-Replace the ellipses with project commands; tests must terminate rather than watch. pnpm additionally requires `"packageManager": "pnpm@X.Y.Z"` with the project's exact stable version; an integrity hash is supported and recommended. No global pnpm version is selected by this repository.
+Replace the ellipses with project commands; tests must terminate rather than watch. pnpm additionally requires an exact stable `packageManager` pin in the root manifest. No global pnpm version is selected by this repository.
 
-[Corepack](https://github.com/nodejs/corepack#readme) is bundled with official Node 22/24 distributions but must be enabled. V1 enables it before [setup-node caching](https://github.com/actions/setup-node/tree/v7.0.0#caching-global-packages-data), which requires the package manager to be available. The second setup-node invocation restores the npm/pnpm download/store cache, never `node_modules`. pnpm overrides must select a distribution with Corepack; Node 25+ no longer bundles it and is outside V1 pnpm support. npm can use other supported Node versions. Pin a full Node patch version for tighter runtime reproducibility.
+### Runtime and security policy
+
+As of 2026-12-22, the accepted minimums are:
+
+| Tool | Supported major | Minimum |
+| --- | --- | --- |
+| Node.js | 22 (legacy) | 22.24.0 |
+| Node.js | 24 (recommended) | 24.24.0 |
+| Node.js | 26 | 26.15.1 |
+| pnpm | 11 | 11.29.1 |
+| pnpm | 12 (recommended for new projects) | 12.30.1 |
+
+These are conservative patch floors, not a guarantee of immunity from new vulnerabilities. See the [December Node security releases](https://nodejs.org/en/blog/vulnerability/december-2026-security-releases), [Node 26 JSON parsing advisory](https://nodejs.org/en/blog/vulnerability/december-2026-json-parse-vulnerability), [pnpm security advisories](https://github.com/pnpm/pnpm/security/advisories), and [pnpm releases](https://github.com/pnpm/pnpm/releases). Review the per-major floors in the version-policy job whenever upstream issues a relevant patch; do not lower them for convenience.
+
+Commit `.node-version` (one exact X.Y.Z version, for example `24.24.0`) and, for pnpm, use:
+
+```json
+{
+  "engines": { "node": "24.x" },
+  "packageManager": "pnpm@12.30.1"
+}
+```
+
+The version file is authoritative. The optional exact `node-version` input is a fallback for projects without the file; if both exist, they must match. Floating versions, prereleases, unsupported majors, below-floor versions and missing lockfiles fail before install. npm uses the version bundled with the selected Node release. pnpm uses [pnpm/setup v3.2.0](https://github.com/pnpm/setup/releases/tag/v3.2.0), which downloads the signed native executable directly and installs the requested Node runtime, without Corepack. Both installed versions are verified before project commands. Existing pnpm pins with Corepack integrity suffixes remain accepted; pnpm/setup verifies the registry signature rather than enforcing that suffix.
+
+**Migration:** replace caller inputs like `node-version: "22"` with an exact patched version file (remove the input), or supply an exact input if the file is absent. Upgrade pnpm 10 or older projects separately; for pnpm 11, update within the major first. Keep the existing lint/typecheck/test/build inputs and names. Do not silently roll this out to consumers using old configuration.
+
+Recommended pnpm 11/12 project hardening in `pnpm-workspace.yaml`:
+
+```yaml
+engineStrict: true
+minimumReleaseAge: 4320
+minimumReleaseAgeStrict: true
+blockExoticSubdeps: true
+strictDepBuilds: true
+```
+
+This is project-owned configuration, not injected by CI. Review dependency build scripts with the project's `allowBuilds` allowlist. For urgent security patches, approve a narrow, temporary release-age exception and remove it when no longer needed. Test pnpm major changes and lockfile updates in their own PR.
+
+The audit is enabled by default and fails for high/critical findings or audit errors. It cannot detect every compromised package or vulnerability in Node, pnpm or container images. Keep the production Docker image's exact Node version and digest aligned with CI and rebuild/redeploy patched containers. Verify the deployment platform honors the pins.
+
+For continuous audit, add a separate scheduled caller, with the same reviewed workflow ref as regular CI:
+
+```yaml
+name: Dependency audit
+on:
+  schedule:
+    - cron: "17 5 * * *"
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  audit:
+    uses: Manuelji022/github-workflows/.github/workflows/node-ci.yml@v1
+    with:
+      package-manager: pnpm
+      run-lint: false
+      run-typecheck: false
+      run-tests: false
+      run-build: false
+```
+
+Change `package-manager` to npm where applicable. Require Version policy and Security audit as PR checks in addition to the enabled code checks.
+
+### Dependency updates with Renovate
+
+Install the [Mend Renovate GitHub App](https://github.com/apps/renovate) for this repository and the consumer repositories you want to maintain. Enable GitHub vulnerability alerts and the app's required repository permissions. No self-hosted runner or token is needed for the hosted app.
+
+In each consumer, commit a root `renovate.json`:
+
+```json
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": ["github>Manuelji022/github-workflows"]
+}
+```
+
+The preset is `default.json` on this repository's default branch. The repository's own `renovate.json` uses that same preset. Regular updates are proposed on Monday; Node/pnpm updates are eligible whenever Renovate runs; vulnerability alerts bypass the ordinary schedule when supported by GitHub. Major upgrades require approval via the dependency dashboard; no updates are automatically merged. GitHub Actions and Dockerfile/Compose image references are pinned by digest where supported. Renovate groups Node runtime updates when possible; verify version-file, container and deployment pins remain aligned. Renovate cannot guarantee detection of every runtime CVE, so monitor upstream advisories and manually update the patch floors.
+
+Renovate includes the six required PR sections and conventional commit prefixes. The PR policy still applies; an oversized change or a bot PR with unexpected format needs human review. Never exempt bots from branch checks.
+
+`validate.yml` runs regression tests against the actual inline version policy and checks both Renovate JSON files with a pinned official validator. It does not exercise consumer installs or deployment; test a real consumer before publishing or advancing a compatibility tag.
 
 ### Python
 
@@ -164,12 +244,13 @@ CI grants only `contents: read`; checkout disables credential persistence. Polic
 
 PR metadata is parsed as JSON in a Python script, never interpolated into executable shell source. Policy does not print raw PR text/filenames into annotations or summaries and never executes project code. It uses the automatic scoped GitHub token only for API reads. See [GitHub reuse and secrets documentation](https://docs.github.com/en/actions/how-tos/reuse-automations/reuse-workflows).
 
-External Actions were verified against official release/tag APIs on 2026-09-10 and are pinned to the matching full commit SHA with version comments:
+External Actions are pinned to full commit SHAs with version comments. The pnpm setup release/tag was verified on 2026-12-22; the original checkout, setup-node and setup-uv pins are retained:
 
 | Action | Release |
 | --- | --- |
 | GitHub checkout | [v7.0.1](https://github.com/actions/checkout/releases/tag/v7.0.1) |
 | GitHub setup-node | [v7.0.0](https://github.com/actions/setup-node/releases/tag/v7.0.0) |
+| pnpm setup | [v3.2.0](https://github.com/pnpm/setup/releases/tag/v3.2.0) |
 | Astral setup-uv | [v10.0.1](https://github.com/astral-sh/setup-uv/releases/tag/v10.0.1) |
 
 These Actions use Node 24 internally, independently of the project's Node version; current hosted runners meet the minimum runner requirement (v2.327.1). Hosted images and runtime minor-version selectors still evolve, so lockfiles and Action pins are not a hermetic build guarantee.
@@ -180,4 +261,16 @@ Future `@v1` tags provide a stable compatibility line that may advance to compat
 
 Treat Action updates as dependency updates: verify the official stable release, resolve its commit, check runtime compatibility, and update both SHA and version comment. Standard `uses:` entries allow later automated updates.
 
-V1 deliberately repeats setup for parallel, independent feedback. It has no framework detection, subdirectory/monorepo orchestration, formatting gate, deployment, release automation, scanning, containers, E2E testing, or dependency automation. Those belong in separate changes.
+The workflows deliberately repeat setup for parallel, independent feedback. They do not implement framework detection, subdirectory/monorepo orchestration, formatting, deployment, container scanning, release automation or E2E testing. Those remain consumer responsibilities or separate changes.
+
+### Runtime and integration checks
+
+Node entries in devEngines.runtime (object or array) must match the exact Node pin.
+After installation, each code job checks Node on PATH and in the project command environment.
+The five recommended workspace settings above are checked as explicit root YAML values.
+Missing or weaker values, unreadable YAML or unavailable PyYAML produce warnings only.
+These checks do not resolve inherited settings or audit exceptions.
+
+Validation uses system Python with PyYAML on Ubuntu. The integration matrix runs the
+policy, installation and test shell steps against a temporary local dependency with npm
+and pnpm 11/12. The unit suite covers rejected versions including Node 26.15.0.

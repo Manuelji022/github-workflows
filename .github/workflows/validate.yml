@@ -1,0 +1,69 @@
+name: Validate workflows
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  policy-tests:
+    name: Version policy tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: /usr/bin/python3 -c "import yaml" || (sudo apt-get update && sudo apt-get install -y python3-yaml)
+      - run: /usr/bin/python3 -m unittest discover -s tests -v
+
+  renovate:
+    name: Renovate configuration
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: "24.24.0"
+          package-manager-cache: false
+      - run: npx --yes --package=renovate@45.49.3 -- renovate-config-validator --no-global --strict default.json renovate.json
+
+  integration:
+    name: Install and test (${{ matrix.node }}, ${{ matrix.manager }} ${{ matrix.pnpm }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { node: "22.24.0", manager: pnpm, pnpm: "11.29.1" }
+          - { node: "24.24.0", manager: pnpm, pnpm: "12.30.1" }
+          - { node: "26.15.1", manager: pnpm, pnpm: "12.30.1" }
+          - { node: "24.24.0", manager: npm, pnpm: "" }
+    env:
+      EXPECTED_NODE: ${{ matrix.node }}
+      EXPECTED_PNPM: ${{ matrix.pnpm }}
+      PACKAGE_MANAGER: ${{ matrix.manager }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        if: matrix.manager == 'npm'
+        with:
+          node-version: ${{ matrix.node }}
+          package-manager-cache: false
+      - uses: pnpm/setup@731dfb6463bbd11c11fd0ee11fe00ed0e36d48a1 # v3.2.0
+        if: matrix.manager == 'pnpm'
+        with:
+          version: ${{ matrix.pnpm }}
+          runtime: node@${{ matrix.node }}
+          install: false
+      - run: /usr/bin/python3 -c "import yaml" || (sudo apt-get update && sudo apt-get install -y python3-yaml)
+      - run: /usr/bin/python3 tests/integration.py
