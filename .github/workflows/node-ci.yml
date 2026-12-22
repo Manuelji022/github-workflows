@@ -4,9 +4,9 @@ on:
   workflow_call:
     inputs:
       node-version:
-        description: Node.js version to use.
+        description: Exact Node.js override; must match .node-version if present.
         type: string
-        default: "22"
+        default: ""
       package-manager:
         description: Package manager (npm or pnpm).
         type: string
@@ -27,6 +27,10 @@ on:
         description: Run the build script.
         type: boolean
         default: true
+      run-audit:
+        description: Audit dependencies for high and critical vulnerabilities.
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -34,55 +38,140 @@ permissions:
 env:
   CI: true
   PACKAGE_MANAGER: ${{ inputs.package-manager }}
-  COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
-  COREPACK_DEFAULT_TO_LATEST: "0"
 
 jobs:
-  lint:
-    name: lint
-    if: ${{ inputs.run-lint }}
+  version-policy:
+    name: Version policy
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 5
+    outputs:
+      node: ${{ steps.versions.outputs.node }}
+      pnpm: ${{ steps.versions.outputs.pnpm }}
     steps:
-      - name: Validate package manager
-        shell: bash
-        run: |
-          case "$PACKAGE_MANAGER" in
-            npm|pnpm) ;;
-            *) echo "::error::package-manager must be npm or pnpm"; exit 1 ;;
-          esac
       - name: Check out project
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Set up Node.js
+      - name: Validate version policy
+        id: versions
+        env:
+          NODE_OVERRIDE: ${{ inputs.node-version }}
+        shell: python
+        run: |
+          import json
+          import os
+          import re
+          from pathlib import Path
+
+          # Update these floors when an advisory requires a newer release.
+          # Floors are per major, not a single cross-major minimum.
+          NODE_FLOORS = {22: (22, 24, 0), 24: (24, 24, 0), 26: (26, 15, 1)}
+          PNPM_FLOORS = {11: (11, 29, 1), 12: (12, 30, 1)}
+          EXACT = r'(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)'
+
+          def check_version(label, value, floors):
+              if not isinstance(value, str) or not re.fullmatch(EXACT, value, re.ASCII):
+                  raise ValueError(f'{label} must be an exact stable X.Y.Z version.')
+              version = tuple(map(int, value.split('.')))
+              floor = floors.get(version[0])
+              if floor is None:
+                  raise ValueError(f'{label} major is not supported by this policy.')
+              if version < floor:
+                  minimum = '.'.join(map(str, floor))
+                  raise ValueError(f'{label} must be at least {minimum} on this major.')
+              return value
+
+          def validate():
+              manager = os.environ['PACKAGE_MANAGER']
+              if manager not in ('npm', 'pnpm'):
+                  raise ValueError('package-manager must be npm or pnpm.')
+              manifest = json.loads(Path('package.json').read_text())
+              if not isinstance(manifest, dict):
+                  raise ValueError('package.json must contain an object.')
+              version_file = Path('.node-version')
+              override = os.environ['NODE_OVERRIDE']
+              if version_file.exists():
+                  node = version_file.read_text().strip()
+                  if override and override != node:
+                      raise ValueError('node-version input must match .node-version.')
+              else:
+                  node = override
+              node = check_version('Node.js', node, NODE_FLOORS)
+              lockfile = 'pnpm-lock.yaml' if manager == 'pnpm' else 'package-lock.json'
+              if not Path(lockfile).is_file():
+                  raise ValueError(f'Commit {lockfile}.')
+              pin = manifest.get('packageManager')
+              pnpm = ''
+              if manager == 'pnpm':
+                  pattern = rf'pnpm@({EXACT})(?:\+sha(?:224|256|384|512)\.[a-fA-F0-9]+)?'
+                  match = re.fullmatch(pattern, pin, re.ASCII) if isinstance(pin, str) else None
+                  if not match:
+                      raise ValueError('Declare packageManager as pnpm@X.Y.Z in package.json.')
+                  pnpm = check_version('pnpm', match.group(1), PNPM_FLOORS)
+              elif pin is not None and (not isinstance(pin, str) or not pin.startswith('npm@')):
+                  raise ValueError('packageManager does not match the npm workflow input.')
+              # An additional package-manager pin must not override the validated pin.
+              dev = manifest.get('devEngines', {})
+              if isinstance(dev, dict) and 'packageManager' in dev:
+                  other = dev['packageManager']
+                  if (not isinstance(other, dict) or other.get('name') != manager
+                          or (manager == 'pnpm' and other.get('version') != pnpm)):
+                      raise ValueError('devEngines.packageManager conflicts with the selected package manager.')
+              with Path(os.environ['GITHUB_OUTPUT']).open('a') as output:
+                  print(f'node={node}', file=output)
+                  print(f'pnpm={pnpm}', file=output)
+              print(f'Validated Node.js {node}' + (f' and pnpm {pnpm}' if pnpm else ' with npm'))
+
+          try:
+              validate()
+          except (ValueError, OSError, TypeError) as error:
+              # Never echo arbitrary manifest/input contents into workflow commands.
+              if isinstance(error, json.JSONDecodeError):
+                  message = 'package.json is not valid JSON.'
+              elif isinstance(error, OSError):
+                  message = 'Required project configuration could not be read.'
+              else:
+                  message = str(error).replace('%', '%25').replace('\r', '%0D').replace('\n', '%0A')
+              print(f'::error::{message}')
+              raise SystemExit(1)
+
+  lint:
+    name: lint
+    if: ${{ inputs.run-lint }}
+    needs: version-policy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Check out project
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Node.js (npm)
+        if: inputs.package-manager == 'npm'
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
-          node-version: ${{ inputs.node-version }}
+          node-version: ${{ needs.version-policy.outputs.node }}
           package-manager-cache: false
-      - name: Enable project-pinned pnpm
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - name: Set up pinned pnpm and Node.js
         if: inputs.package-manager == 'pnpm'
+        uses: pnpm/setup@731dfb6463bbd11c11fd0ee11fe00ed0e36d48a1 # v3.2.0
+        with:
+          version: ${{ needs.version-policy.outputs.pnpm }}
+          runtime: node@${{ needs.version-policy.outputs.node }}
+          install: false
+          cache: true
+      - name: Verify installed versions
+        env:
+          EXPECTED_NODE: ${{ needs.version-policy.outputs.node }}
+          EXPECTED_PNPM: ${{ needs.version-policy.outputs.pnpm }}
         shell: bash
         run: |
-          node <<'JS'
-          const { packageManager } = require('./package.json');
-          if (!/^pnpm@\d+\.\d+\.\d+(?:\+sha(?:224|256|384|512)\.[a-fA-F0-9]+)?$/.test(packageManager || '')) {
-            console.error('::error::Declare an exact stable pnpm version in package.json packageManager (pnpm@X.Y.Z, optionally with an integrity hash).');
-            process.exit(1);
-          }
-          JS
-          if ! command -v corepack >/dev/null; then
-            echo "::error::pnpm requires a Node distribution with Corepack (Node 22 or 24)."
-            exit 1
+          test "$(node --version)" = "v$EXPECTED_NODE" || { echo "::error::Node.js version mismatch"; exit 1; }
+          if [ "$PACKAGE_MANAGER" = pnpm ]; then
+            test "$(pnpm --version)" = "$EXPECTED_PNPM" || { echo "::error::pnpm version mismatch"; exit 1; }
           fi
-          corepack enable pnpm
-          pnpm --version
-      - name: Restore package-manager cache
-        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
-        with:
-          node-version: ${{ inputs.node-version }}
-          cache: ${{ inputs.package-manager }}
-          cache-dependency-path: ${{ inputs.package-manager == 'pnpm' && 'pnpm-lock.yaml' || 'package-lock.json' }}
       - name: Install locked dependencies
         shell: bash
         run: |
@@ -106,48 +195,40 @@ jobs:
   typecheck:
     name: typecheck
     if: ${{ inputs.run-typecheck }}
+    needs: version-policy
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
-      - name: Validate package manager
-        shell: bash
-        run: |
-          case "$PACKAGE_MANAGER" in
-            npm|pnpm) ;;
-            *) echo "::error::package-manager must be npm or pnpm"; exit 1 ;;
-          esac
       - name: Check out project
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Set up Node.js
+      - name: Set up Node.js (npm)
+        if: inputs.package-manager == 'npm'
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
-          node-version: ${{ inputs.node-version }}
+          node-version: ${{ needs.version-policy.outputs.node }}
           package-manager-cache: false
-      - name: Enable project-pinned pnpm
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - name: Set up pinned pnpm and Node.js
         if: inputs.package-manager == 'pnpm'
+        uses: pnpm/setup@731dfb6463bbd11c11fd0ee11fe00ed0e36d48a1 # v3.2.0
+        with:
+          version: ${{ needs.version-policy.outputs.pnpm }}
+          runtime: node@${{ needs.version-policy.outputs.node }}
+          install: false
+          cache: true
+      - name: Verify installed versions
+        env:
+          EXPECTED_NODE: ${{ needs.version-policy.outputs.node }}
+          EXPECTED_PNPM: ${{ needs.version-policy.outputs.pnpm }}
         shell: bash
         run: |
-          node <<'JS'
-          const { packageManager } = require('./package.json');
-          if (!/^pnpm@\d+\.\d+\.\d+(?:\+sha(?:224|256|384|512)\.[a-fA-F0-9]+)?$/.test(packageManager || '')) {
-            console.error('::error::Declare an exact stable pnpm version in package.json packageManager (pnpm@X.Y.Z, optionally with an integrity hash).');
-            process.exit(1);
-          }
-          JS
-          if ! command -v corepack >/dev/null; then
-            echo "::error::pnpm requires a Node distribution with Corepack (Node 22 or 24)."
-            exit 1
+          test "$(node --version)" = "v$EXPECTED_NODE" || { echo "::error::Node.js version mismatch"; exit 1; }
+          if [ "$PACKAGE_MANAGER" = pnpm ]; then
+            test "$(pnpm --version)" = "$EXPECTED_PNPM" || { echo "::error::pnpm version mismatch"; exit 1; }
           fi
-          corepack enable pnpm
-          pnpm --version
-      - name: Restore package-manager cache
-        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
-        with:
-          node-version: ${{ inputs.node-version }}
-          cache: ${{ inputs.package-manager }}
-          cache-dependency-path: ${{ inputs.package-manager == 'pnpm' && 'pnpm-lock.yaml' || 'package-lock.json' }}
       - name: Install locked dependencies
         shell: bash
         run: |
@@ -171,48 +252,40 @@ jobs:
   test:
     name: test
     if: ${{ inputs.run-tests }}
+    needs: version-policy
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
-      - name: Validate package manager
-        shell: bash
-        run: |
-          case "$PACKAGE_MANAGER" in
-            npm|pnpm) ;;
-            *) echo "::error::package-manager must be npm or pnpm"; exit 1 ;;
-          esac
       - name: Check out project
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Set up Node.js
+      - name: Set up Node.js (npm)
+        if: inputs.package-manager == 'npm'
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
-          node-version: ${{ inputs.node-version }}
+          node-version: ${{ needs.version-policy.outputs.node }}
           package-manager-cache: false
-      - name: Enable project-pinned pnpm
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - name: Set up pinned pnpm and Node.js
         if: inputs.package-manager == 'pnpm'
+        uses: pnpm/setup@731dfb6463bbd11c11fd0ee11fe00ed0e36d48a1 # v3.2.0
+        with:
+          version: ${{ needs.version-policy.outputs.pnpm }}
+          runtime: node@${{ needs.version-policy.outputs.node }}
+          install: false
+          cache: true
+      - name: Verify installed versions
+        env:
+          EXPECTED_NODE: ${{ needs.version-policy.outputs.node }}
+          EXPECTED_PNPM: ${{ needs.version-policy.outputs.pnpm }}
         shell: bash
         run: |
-          node <<'JS'
-          const { packageManager } = require('./package.json');
-          if (!/^pnpm@\d+\.\d+\.\d+(?:\+sha(?:224|256|384|512)\.[a-fA-F0-9]+)?$/.test(packageManager || '')) {
-            console.error('::error::Declare an exact stable pnpm version in package.json packageManager (pnpm@X.Y.Z, optionally with an integrity hash).');
-            process.exit(1);
-          }
-          JS
-          if ! command -v corepack >/dev/null; then
-            echo "::error::pnpm requires a Node distribution with Corepack (Node 22 or 24)."
-            exit 1
+          test "$(node --version)" = "v$EXPECTED_NODE" || { echo "::error::Node.js version mismatch"; exit 1; }
+          if [ "$PACKAGE_MANAGER" = pnpm ]; then
+            test "$(pnpm --version)" = "$EXPECTED_PNPM" || { echo "::error::pnpm version mismatch"; exit 1; }
           fi
-          corepack enable pnpm
-          pnpm --version
-      - name: Restore package-manager cache
-        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
-        with:
-          node-version: ${{ inputs.node-version }}
-          cache: ${{ inputs.package-manager }}
-          cache-dependency-path: ${{ inputs.package-manager == 'pnpm' && 'pnpm-lock.yaml' || 'package-lock.json' }}
       - name: Install locked dependencies
         shell: bash
         run: |
@@ -236,48 +309,40 @@ jobs:
   build:
     name: build
     if: ${{ inputs.run-build }}
+    needs: version-policy
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
-      - name: Validate package manager
-        shell: bash
-        run: |
-          case "$PACKAGE_MANAGER" in
-            npm|pnpm) ;;
-            *) echo "::error::package-manager must be npm or pnpm"; exit 1 ;;
-          esac
       - name: Check out project
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Set up Node.js
+      - name: Set up Node.js (npm)
+        if: inputs.package-manager == 'npm'
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
-          node-version: ${{ inputs.node-version }}
+          node-version: ${{ needs.version-policy.outputs.node }}
           package-manager-cache: false
-      - name: Enable project-pinned pnpm
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - name: Set up pinned pnpm and Node.js
         if: inputs.package-manager == 'pnpm'
+        uses: pnpm/setup@731dfb6463bbd11c11fd0ee11fe00ed0e36d48a1 # v3.2.0
+        with:
+          version: ${{ needs.version-policy.outputs.pnpm }}
+          runtime: node@${{ needs.version-policy.outputs.node }}
+          install: false
+          cache: true
+      - name: Verify installed versions
+        env:
+          EXPECTED_NODE: ${{ needs.version-policy.outputs.node }}
+          EXPECTED_PNPM: ${{ needs.version-policy.outputs.pnpm }}
         shell: bash
         run: |
-          node <<'JS'
-          const { packageManager } = require('./package.json');
-          if (!/^pnpm@\d+\.\d+\.\d+(?:\+sha(?:224|256|384|512)\.[a-fA-F0-9]+)?$/.test(packageManager || '')) {
-            console.error('::error::Declare an exact stable pnpm version in package.json packageManager (pnpm@X.Y.Z, optionally with an integrity hash).');
-            process.exit(1);
-          }
-          JS
-          if ! command -v corepack >/dev/null; then
-            echo "::error::pnpm requires a Node distribution with Corepack (Node 22 or 24)."
-            exit 1
+          test "$(node --version)" = "v$EXPECTED_NODE" || { echo "::error::Node.js version mismatch"; exit 1; }
+          if [ "$PACKAGE_MANAGER" = pnpm ]; then
+            test "$(pnpm --version)" = "$EXPECTED_PNPM" || { echo "::error::pnpm version mismatch"; exit 1; }
           fi
-          corepack enable pnpm
-          pnpm --version
-      - name: Restore package-manager cache
-        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
-        with:
-          node-version: ${{ inputs.node-version }}
-          cache: ${{ inputs.package-manager }}
-          cache-dependency-path: ${{ inputs.package-manager == 'pnpm' && 'pnpm-lock.yaml' || 'package-lock.json' }}
       - name: Install locked dependencies
         shell: bash
         run: |
@@ -297,3 +362,47 @@ jobs:
           }
           JS
           "$PACKAGE_MANAGER" run build
+
+  audit:
+    name: Security audit
+    if: ${{ inputs.run-audit }}
+    needs: version-policy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Check out project
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Node.js (npm)
+        if: inputs.package-manager == 'npm'
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: ${{ needs.version-policy.outputs.node }}
+          package-manager-cache: false
+      - name: Set up pinned pnpm and Node.js
+        if: inputs.package-manager == 'pnpm'
+        uses: pnpm/setup@731dfb6463bbd11c11fd0ee11fe00ed0e36d48a1 # v3.2.0
+        with:
+          version: ${{ needs.version-policy.outputs.pnpm }}
+          runtime: node@${{ needs.version-policy.outputs.node }}
+          install: false
+          cache: false
+      - name: Verify installed versions
+        env:
+          EXPECTED_NODE: ${{ needs.version-policy.outputs.node }}
+          EXPECTED_PNPM: ${{ needs.version-policy.outputs.pnpm }}
+        shell: bash
+        run: |
+          test "$(node --version)" = "v$EXPECTED_NODE" || { echo "::error::Node.js version mismatch"; exit 1; }
+          if [ "$PACKAGE_MANAGER" = pnpm ]; then
+            test "$(pnpm --version)" = "$EXPECTED_PNPM" || { echo "::error::pnpm version mismatch"; exit 1; }
+          fi
+      - name: Audit locked dependencies
+        shell: bash
+        run: |
+          if [ "$PACKAGE_MANAGER" = pnpm ]; then
+            pnpm audit --audit-level=high
+          else
+            npm audit --package-lock-only --audit-level=high
+          fi
