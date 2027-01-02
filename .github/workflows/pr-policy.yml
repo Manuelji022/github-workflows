@@ -122,7 +122,7 @@ jobs:
                   raise ValueError('PR changed during validation; rerun the policy check.')
               if len(files) != before['changed_files'] or len({f['filename'] for f in files}) != len(files):
                   raise ValueError('GitHub returned an incomplete file list (API limit: 3,000 files). Split the PR.')
-              excluded = {'package-lock.json', 'pnpm-lock.yaml', 'yarn.lock', 'uv.lock'}
+              excluded = {'package-lock.json', 'pnpm-lock.yaml', 'yarn.lock', 'uv.lock', 'bun.lock'}
               # Renaming source to a lockfile must not hide the source change.
               def is_lockfile(file):
                   return (PurePosixPath(file['filename']).name in excluded

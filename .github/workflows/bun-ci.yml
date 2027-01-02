@@ -1,0 +1,389 @@
+name: Bun CI
+
+on:
+  workflow_call:
+    inputs:
+      node-version:
+        description: Optional exact Node.js override; must match .node-version if present.
+        type: string
+        default: ""
+      run-lint:
+        description: Run the lint script.
+        type: boolean
+        default: true
+      run-typecheck:
+        description: Run the typecheck script.
+        type: boolean
+        default: true
+      run-tests:
+        description: Run the test script.
+        type: boolean
+        default: true
+      run-build:
+        description: Run the build script.
+        type: boolean
+        default: true
+      run-audit:
+        description: Audit dependencies for high and critical vulnerabilities.
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+env:
+  CI: true
+
+jobs:
+  version-policy:
+    name: Version policy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      bun: ${{ steps.versions.outputs.bun }}
+      node: ${{ steps.versions.outputs.node }}
+    steps:
+      - name: Check out project
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Validate version policy
+        id: versions
+        env:
+          NODE_OVERRIDE: ${{ inputs.node-version }}
+        shell: /usr/bin/python3 {0}
+        run: |
+          import json
+          import os
+          import re
+          from pathlib import Path
+
+          # Update these floors when an advisory requires a newer release.
+          # Floors are per major, not a single cross-major minimum.
+          NODE_FLOORS = {22: (22, 24, 0), 24: (24, 24, 0), 26: (26, 15, 1)}
+          BUN_FLOORS = {1: (1, 4, 5)}
+          EXACT = r'(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)'
+
+          def check_version(label, value, floors):
+              if not isinstance(value, str) or not re.fullmatch(EXACT, value, re.ASCII):
+                  raise ValueError(f'{label} must be an exact stable X.Y.Z version.')
+              version = tuple(map(int, value.split('.')))
+              floor = floors.get(version[0])
+              if floor is None:
+                  raise ValueError(f'{label} major is not supported by this policy.')
+              if version < floor:
+                  minimum = '.'.join(map(str, floor))
+                  raise ValueError(f'{label} must be at least {minimum} on this major.')
+              return value
+
+          def validate():
+              manifest = json.loads(Path('package.json').read_text())
+              if not isinstance(manifest, dict):
+                  raise ValueError('package.json must contain an object.')
+              pin = manifest.get('packageManager')
+              match = re.fullmatch(rf'bun@({EXACT})', pin, re.ASCII) if isinstance(pin, str) else None
+              if not match:
+                  raise ValueError('Declare packageManager as bun@X.Y.Z in package.json.')
+              bun = check_version('Bun', match.group(1), BUN_FLOORS)
+              if Path('bun.lockb').exists():
+                  raise ValueError('Remove bun.lockb and commit the text-based bun.lock.')
+              if not Path('bun.lock').is_file():
+                  raise ValueError('Commit bun.lock.')
+              version_file = Path('.node-version')
+              override = os.environ['NODE_OVERRIDE']
+              if version_file.exists():
+                  node = version_file.read_text().strip()
+                  if override and override != node:
+                      raise ValueError('node-version input must match .node-version.')
+                  node = check_version('Node.js', node, NODE_FLOORS)
+              else:
+                  node = override
+                  if node:
+                      node = check_version('Node.js', node, NODE_FLOORS)
+              # Additional runtime and package-manager pins must not override the validated pins.
+              dev = manifest.get('devEngines', {})
+              if not isinstance(dev, dict):
+                  raise ValueError('devEngines must be an object.')
+              runtimes = dev.get('runtime', [])
+              for runtime in runtimes if isinstance(runtimes, list) else [runtimes]:
+                  if not isinstance(runtime, dict) or not isinstance(runtime.get('name'), str):
+                      raise ValueError('Invalid devEngines.runtime declaration.')
+                  if runtime['name'] == 'bun' and runtime.get('version') != bun:
+                      raise ValueError('devEngines.runtime must match the exact Bun pin.')
+                  if runtime['name'] == 'node' and node and runtime.get('version') != node:
+                      raise ValueError('devEngines.runtime must match the exact Node.js pin.')
+              if 'packageManager' in dev:
+                  other = dev['packageManager']
+                  if (not isinstance(other, dict) or other.get('name') != 'bun'
+                          or other.get('version') != bun):
+                      raise ValueError('devEngines.packageManager conflicts with the Bun pin.')
+              with Path(os.environ['GITHUB_OUTPUT']).open('a') as output:
+                  print(f'bun={bun}', file=output)
+                  print(f'node={node}', file=output)
+              print(f'Validated Bun {bun}' + (f' and Node.js {node}' if node else ''))
+
+          try:
+              validate()
+          except (ValueError, OSError, TypeError) as error:
+              # Never echo arbitrary manifest/input contents into workflow commands.
+              if isinstance(error, json.JSONDecodeError):
+                  message = 'package.json is not valid JSON.'
+              elif isinstance(error, OSError):
+                  message = 'Required project configuration could not be read.'
+              else:
+                  message = str(error).replace('%', '%25').replace('\r', '%0D').replace('\n', '%0A')
+              print(f'::error::{message}')
+              raise SystemExit(1)
+
+  lint:
+    name: lint
+    if: ${{ inputs.run-lint }}
+    needs: version-policy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Check out project
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up pinned Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: ${{ needs.version-policy.outputs.bun }}
+      - name: Set up pinned Node.js
+        if: ${{ needs.version-policy.outputs.node != '' }}
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: ${{ needs.version-policy.outputs.node }}
+          package-manager-cache: false
+      - name: Verify installed versions
+        env:
+          EXPECTED_BUN: ${{ needs.version-policy.outputs.bun }}
+          EXPECTED_NODE: ${{ needs.version-policy.outputs.node }}
+        shell: bash
+        run: |
+          test "$(bun --version)" = "$EXPECTED_BUN" || { echo "::error::Bun version mismatch"; exit 1; }
+          if [ -n "$EXPECTED_NODE" ]; then
+            test "$(node --version)" = "v$EXPECTED_NODE" || { echo "::error::Node.js version mismatch"; exit 1; }
+          fi
+      - name: Install locked dependencies
+        shell: bash
+        run: bun install --frozen-lockfile
+      - name: Verify project Node.js after install
+        if: ${{ needs.version-policy.outputs.node != '' }}
+        shell: bash
+        env:
+          EXPECTED_NODE: ${{ needs.version-policy.outputs.node }}
+        run: |
+          test "$(node --version)" = "v$EXPECTED_NODE"
+          actual=$(PATH="$PWD/node_modules/.bin:$PATH" node -p 'process.versions.node')
+          test "$actual" = "$EXPECTED_NODE" || { echo "::error::Project Node.js differs from the validated pin"; exit 1; }
+      - name: Run lint
+        shell: bash
+        run: |
+          /usr/bin/python3 - <<'PY'
+          import json
+          from pathlib import Path
+          scripts = json.loads(Path('package.json').read_text()).get('scripts')
+          value = scripts.get('lint') if isinstance(scripts, dict) else None
+          if not isinstance(value, str) or not value.strip():
+              print('::error::Enabled check requires a non-empty lint script in package.json.')
+              raise SystemExit(1)
+          PY
+          bun run lint
+
+  typecheck:
+    name: typecheck
+    if: ${{ inputs.run-typecheck }}
+    needs: version-policy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Check out project
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up pinned Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: ${{ needs.version-policy.outputs.bun }}
+      - name: Set up pinned Node.js
+        if: ${{ needs.version-policy.outputs.node != '' }}
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: ${{ needs.version-policy.outputs.node }}
+          package-manager-cache: false
+      - name: Verify installed versions
+        env:
+          EXPECTED_BUN: ${{ needs.version-policy.outputs.bun }}
+          EXPECTED_NODE: ${{ needs.version-policy.outputs.node }}
+        shell: bash
+        run: |
+          test "$(bun --version)" = "$EXPECTED_BUN" || { echo "::error::Bun version mismatch"; exit 1; }
+          if [ -n "$EXPECTED_NODE" ]; then
+            test "$(node --version)" = "v$EXPECTED_NODE" || { echo "::error::Node.js version mismatch"; exit 1; }
+          fi
+      - name: Install locked dependencies
+        shell: bash
+        run: bun install --frozen-lockfile
+      - name: Verify project Node.js after install
+        if: ${{ needs.version-policy.outputs.node != '' }}
+        shell: bash
+        env:
+          EXPECTED_NODE: ${{ needs.version-policy.outputs.node }}
+        run: |
+          test "$(node --version)" = "v$EXPECTED_NODE"
+          actual=$(PATH="$PWD/node_modules/.bin:$PATH" node -p 'process.versions.node')
+          test "$actual" = "$EXPECTED_NODE" || { echo "::error::Project Node.js differs from the validated pin"; exit 1; }
+      - name: Run typecheck
+        shell: bash
+        run: |
+          /usr/bin/python3 - <<'PY'
+          import json
+          from pathlib import Path
+          scripts = json.loads(Path('package.json').read_text()).get('scripts')
+          value = scripts.get('typecheck') if isinstance(scripts, dict) else None
+          if not isinstance(value, str) or not value.strip():
+              print('::error::Enabled check requires a non-empty typecheck script in package.json.')
+              raise SystemExit(1)
+          PY
+          bun run typecheck
+
+  test:
+    name: test
+    if: ${{ inputs.run-tests }}
+    needs: version-policy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Check out project
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up pinned Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: ${{ needs.version-policy.outputs.bun }}
+      - name: Set up pinned Node.js
+        if: ${{ needs.version-policy.outputs.node != '' }}
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: ${{ needs.version-policy.outputs.node }}
+          package-manager-cache: false
+      - name: Verify installed versions
+        env:
+          EXPECTED_BUN: ${{ needs.version-policy.outputs.bun }}
+          EXPECTED_NODE: ${{ needs.version-policy.outputs.node }}
+        shell: bash
+        run: |
+          test "$(bun --version)" = "$EXPECTED_BUN" || { echo "::error::Bun version mismatch"; exit 1; }
+          if [ -n "$EXPECTED_NODE" ]; then
+            test "$(node --version)" = "v$EXPECTED_NODE" || { echo "::error::Node.js version mismatch"; exit 1; }
+          fi
+      - name: Install locked dependencies
+        shell: bash
+        run: bun install --frozen-lockfile
+      - name: Verify project Node.js after install
+        if: ${{ needs.version-policy.outputs.node != '' }}
+        shell: bash
+        env:
+          EXPECTED_NODE: ${{ needs.version-policy.outputs.node }}
+        run: |
+          test "$(node --version)" = "v$EXPECTED_NODE"
+          actual=$(PATH="$PWD/node_modules/.bin:$PATH" node -p 'process.versions.node')
+          test "$actual" = "$EXPECTED_NODE" || { echo "::error::Project Node.js differs from the validated pin"; exit 1; }
+      - name: Run test
+        shell: bash
+        run: |
+          /usr/bin/python3 - <<'PY'
+          import json
+          from pathlib import Path
+          scripts = json.loads(Path('package.json').read_text()).get('scripts')
+          value = scripts.get('test') if isinstance(scripts, dict) else None
+          if not isinstance(value, str) or not value.strip():
+              print('::error::Enabled check requires a non-empty test script in package.json.')
+              raise SystemExit(1)
+          PY
+          bun run test
+
+  build:
+    name: build
+    if: ${{ inputs.run-build }}
+    needs: version-policy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Check out project
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up pinned Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: ${{ needs.version-policy.outputs.bun }}
+      - name: Set up pinned Node.js
+        if: ${{ needs.version-policy.outputs.node != '' }}
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: ${{ needs.version-policy.outputs.node }}
+          package-manager-cache: false
+      - name: Verify installed versions
+        env:
+          EXPECTED_BUN: ${{ needs.version-policy.outputs.bun }}
+          EXPECTED_NODE: ${{ needs.version-policy.outputs.node }}
+        shell: bash
+        run: |
+          test "$(bun --version)" = "$EXPECTED_BUN" || { echo "::error::Bun version mismatch"; exit 1; }
+          if [ -n "$EXPECTED_NODE" ]; then
+            test "$(node --version)" = "v$EXPECTED_NODE" || { echo "::error::Node.js version mismatch"; exit 1; }
+          fi
+      - name: Install locked dependencies
+        shell: bash
+        run: bun install --frozen-lockfile
+      - name: Verify project Node.js after install
+        if: ${{ needs.version-policy.outputs.node != '' }}
+        shell: bash
+        env:
+          EXPECTED_NODE: ${{ needs.version-policy.outputs.node }}
+        run: |
+          test "$(node --version)" = "v$EXPECTED_NODE"
+          actual=$(PATH="$PWD/node_modules/.bin:$PATH" node -p 'process.versions.node')
+          test "$actual" = "$EXPECTED_NODE" || { echo "::error::Project Node.js differs from the validated pin"; exit 1; }
+      - name: Run build
+        shell: bash
+        run: |
+          /usr/bin/python3 - <<'PY'
+          import json
+          from pathlib import Path
+          scripts = json.loads(Path('package.json').read_text()).get('scripts')
+          value = scripts.get('build') if isinstance(scripts, dict) else None
+          if not isinstance(value, str) or not value.strip():
+              print('::error::Enabled check requires a non-empty build script in package.json.')
+              raise SystemExit(1)
+          PY
+          bun run build
+
+  audit:
+    name: Security audit
+    if: ${{ inputs.run-audit }}
+    needs: version-policy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Check out project
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up pinned Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: ${{ needs.version-policy.outputs.bun }}
+      - name: Verify installed versions
+        env:
+          EXPECTED_BUN: ${{ needs.version-policy.outputs.bun }}
+        shell: bash
+        run: |
+          test "$(bun --version)" = "$EXPECTED_BUN" || { echo "::error::Bun version mismatch"; exit 1; }
+      - name: Audit locked dependencies
+        shell: bash
+        run: bun audit --audit-level=high
